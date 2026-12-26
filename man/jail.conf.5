@@ -26,6 +26,13 @@ Actions defining the commands for banning and unbanning of IP address
 .TP
 \fIjail.conf\fR
 Jails defining combinations of Filters with Actions.
+.PP
+This page documents the core configuration settings.  Other settings, e.g.
+options specific to a particular filter or action, are documented in the
+comments of the shipped configuration files (\fIjail.conf\fR,
+\fIfilter.d/*.conf\fR and \fIaction.d/*.conf\fR), which also serve as
+examples; newly introduced settings are described in the shipped
+\fIChangeLog\fR.
 
 
 .SH "CONFIGURATION FILES FORMAT"
@@ -140,6 +147,10 @@ Note. If fail2ban running as systemd-service, for logging to the systemd-journal
 Only a single log target can be specified.
 If you change logtarget from the default value and you are using logrotate -- also adjust or disable rotation in the
 corresponding configuration file (e.g. /etc/logrotate.d/fail2ban on Debian systems).
+.TP
+.B syslogsocket
+syslog socket filename, only used when \fBlogtarget\fR is SYSLOG.  The value
+\fIauto\fR (default) selects a predefined platform-dependent path.
 .TP
 .B socket
 socket filename.  Default: /var/run/fail2ban/fail2ban.sock
@@ -326,6 +337,53 @@ This will cache the result of \fBignorecommand\fR (does not call it repeatedly) 
 .B bantime
 effective ban duration (in seconds or time abbreviation format).
 .TP
+.B bantime.increment
+boolean value (default false).  If true, the database (see \fBdbfile\fR) is
+searched for previous bans of the same IP address and the ban duration is
+increased for repeat offenders, using \fBbantime\fR as the initial duration.
+The increased duration is calculated with \fBbantime.formula\fR (or
+\fBbantime.multipliers\fR) and \fBbantime.factor\fR, and can be capped with
+\fBbantime.maxtime\fR.  This option has no effect if the database is disabled.
+.TP
+.B bantime.factor
+coefficient used in the calculation of the increased ban duration (see
+\fBbantime.increment\fR).  Default: 1
+.TP
+.B bantime.formula
+formula used to calculate the increased ban duration, in which
+\fIban.Time\fR is the initial \fBbantime\fR, \fIban.Count\fR is the number of
+previous bans and \fIbanFactor\fR is \fBbantime.factor\fR.  Default:
+\fIban.Time * (1<<(ban.Count if ban.Count<20 else 20)) * banFactor\fR, i.e.
+the duration grows by factors 1, 2, 4, 8, 16, ... for repeat offenders.
+The result is never less than the initial \fBbantime\fR.
+.TP
+.B bantime.multipliers
+space-separated list of integer multipliers used instead of
+\fBbantime.formula\fR to calculate the increased ban duration
+(\fBbantime\fR * \fBbantime.factor\fR * multiplier), e.g.
+\fI1 2 4 8 16 32 64\fR.  The multiplier corresponding to the number of
+previous bans is used; if that number reaches or exceeds the length of the
+list, the last multiplier is used.
+.TP
+.B bantime.maxtime
+maximum ban duration (in seconds or time abbreviation format) for the
+increased ban duration (see \fBbantime.increment\fR).  By default it is
+unset and the duration is not capped.  The cap is applied before
+\fBbantime.rndtime\fR is added, so the final duration can exceed it by up
+to that random amount.
+.TP
+.B bantime.rndtime
+maximum random time (in seconds or time abbreviation format) added to the
+increased ban duration (see \fBbantime.increment\fR), so that the exact time
+an IP address can be unbanned cannot be calculated in advance.  A random
+amount between 0 and this value is added, after the \fBbantime.maxtime\fR
+cap.  By default it is unset and no random time is added.
+.TP
+.B bantime.overalljails
+boolean value (default false).  If true, the search for previous bans (see
+\fBbantime.increment\fR) is performed across all jails; otherwise only the
+current jail is searched.
+.TP
 .B findtime
 time interval (in seconds or time abbreviation format) before the current time where failures will count towards a ban.
 .TP
@@ -459,11 +517,65 @@ command(s) executed when the jail stops.
 .B actioncheck
 command(s) ran before any other action. It aims to verify if the environment is still ok.
 .TP
+.B actionrepair
+command(s) executed to restore a sane environment if \fBactioncheck\fR fails.
+If not specified, the action is restarted instead (i.e. \fBactionstop\fR,
+followed by \fBactionstart\fR, the latter on demand if
+\fBactionstart_on_demand\fR is in effect).
+.TP
 .B actionban
 command(s) that bans the IP address after \fBmaxretry\fR log lines matches within last \fBfindtime\fR seconds.
 .TP
+.B actionprolong
+command(s) executed when the ban duration of an already banned IP address is
+prolonged (e.g. due to \fBbantime.increment\fR), for example to update the
+timeout of an existing ban rule.  If not specified, no command is executed
+for the prolongation.
+.TP
+.B actionreban
+command(s) executed instead of \fBactionban\fR when an already banned IP
+address is banned again (e.g. after a repair of the environment, if new
+failures are logged for it).  If not specified, \fBactionban\fR is repeated.
+.TP
 .B actionunban
 command(s) that unbans the IP address after \fBbantime\fR.
+.TP
+.B actionflush
+command(s) executed to flush all bans of the action at once, e.g. when
+unbanning all IP addresses, removing the action on reload, or stopping the
+jail.  If specified, \fBactionunban\fR is not executed for each single
+ticket.
+.TP
+.B actionreload
+command(s) executed when the action is reloaded.  If not specified, the
+action does not support reloading and changed parameters take effect after a
+restart of the jail.
+.PP
+The following boolean parameters can also be present in the [Definition]
+section.  Like other action parameters, they can be overridden for a
+particular jail as arguments of the action specification in
+\fIjail.conf/jail.local\fR, e.g. \fIaction = mail[norestored=false]\fR.
+.TP
+.B norestored
+boolean value (default false).  If true, the ban and prolongation commands
+of this action are not executed for tickets restored from the database
+after a restart, e.g. to avoid sending duplicate notification e-mails.
+Unbanning such tickets is not affected.  See also the \fBrestored\fR tag
+below.
+.TP
+.B actionstart_on_demand
+boolean value.  If true, \fBactionstart\fR is not executed when the jail
+starts, but on demand at the first ban (separately for each address family);
+\fBactionstop\fR is then executed only for families that were started.  If
+false, \fBactionstart\fR is executed when the jail starts.  If not set, it is
+enabled automatically for actions with family-dependent (conditional)
+parameters.
+.TP
+.B actionrepair_on_unban
+boolean value (default false).  If true, a failed \fBactioncheck\fR during
+unbanning (including flushing the bans when the jail stops or the action is
+removed) may trigger a repair of the environment (see
+\fBactionrepair\fR); by default such a repair is avoided in these cases.
 .PP
 The [Init] section allows for action-specific settings. In \fIjail.conf/jail.local\fR these can be overwritten for a particular jail as options to the jail. The following are special tags which can be set in the [Init] section:
 .TP
@@ -473,7 +585,7 @@ The maximum period of time in seconds that a command can executed, before being 
 .RE
 
 Commands specified in the [Definition] section are executed through a system shell so shell redirection and process control is allowed. The commands should
-return 0, otherwise error would be logged.  Moreover if \fBactioncheck\fR exits with non-0 status, it is taken as indication that firewall status has changed and fail2ban needs to reinitialize itself (i.e. issue \fBactionstop\fR and \fBactionstart\fR commands).
+return 0, otherwise error would be logged.  Moreover if \fBactioncheck\fR exits with non-0 status, it is taken as indication that firewall status has changed and fail2ban tries to restore a sane environment, using \fBactionrepair\fR if specified or reinitializing the action (i.e. issuing \fBactionstop\fR and \fBactionstart\fR commands) otherwise.
 Tags are enclosed in <>.  All the elements of [Init] are tags that are replaced in all action commands.  Tags can be added by the
 \fBfail2ban-client\fR using the "set <JAIL> action <ACT>" command. \fB<br>\fR is a tag that is always a new line (\\n).
 
